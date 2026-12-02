@@ -566,6 +566,53 @@ def _try_watch_lock(database: Path):
     return handle
 
 
+def _read_proc_locks() -> str:
+    """Return the kernel lock table. A failure means the lock cannot be observed."""
+    return Path("/proc/locks").read_text(encoding="utf-8")
+
+
+def _proc_locks_holds(text: str, token: str) -> bool:
+    """Return whether `text` lists an exclusive flock on `token` (`major:minor:inode`)."""
+    for line in text.splitlines():
+        parts = line.split()
+        # Holder lines are "id: FLOCK ADVISORY WRITE pid major:minor:inode start end".
+        # A blocked waiter starts with "->" and shifts those fields, so it does not match.
+        if len(parts) >= 6 and parts[1] == "FLOCK" and parts[3] == "WRITE" and parts[5] == token:
+            return True
+    return False
+
+
+def _watch_lock_held(database: Path) -> bool | None:
+    """Return whether some process holds the exclusive lock beside `database`.
+
+    False when the lock file is absent or the kernel lists no exclusive flock on it.
+    None when the file cannot be statted or the kernel lock table cannot be read,
+    so a caller can leave the beat to decide. This does not open the lock and does
+    not create the file.
+    """
+    path = _watch_lock_path(database)
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    token = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+    try:
+        text = _read_proc_locks()
+    except OSError:
+        return None
+    return _proc_locks_holds(text, token)
+
+
+def _watch_lock_state(connection: sqlite3.Connection) -> bool | None:
+    """Return the lock observation for this connection's database, or None if it is not a file."""
+    database = _database_path(connection)
+    if database is None:
+        return None
+    return _watch_lock_held(database)
+
+
 def _watch_busy_message(connection: sqlite3.Connection) -> str:
     """Describe the watcher that holds the lock, when its beat can be read."""
     try:
@@ -642,8 +689,12 @@ def watcher_status(connection: sqlite3.Connection, now: datetime | None = None) 
     `now` defaults to the current time. A database no watcher has written reads as
     `absent`. `late` is true only while `waiting` after `due_at`. `stale` is true
     when a running watcher has been quiet for `STALE_AFTER` seconds. `pid` is the
-    process that wrote the row, or null when that row predates pids.
+    process that wrote the row, or null when that row predates pids. `locked` is
+    whether some process holds the exclusive lock beside the database: false when
+    the file is absent or the kernel lists no exclusive flock on it, and null when
+    that cannot be told. The read does not take the lock or create the file.
     """
+    locked = _watch_lock_state(connection)
     if now is None:
         now = _now()
     if not isinstance(now, datetime) or now.tzinfo is None:
@@ -654,7 +705,7 @@ def watcher_status(connection: sqlite3.Connection, now: datetime | None = None) 
     if row is None:
         return {"state": "absent", "phase": None, "interval": None, "started_at": None, "beat_at": None,
                 "rounds": None, "due_at": None, "late": False, "stale": False, "quiet_seconds": None,
-                "pid": None}
+                "pid": None, "locked": locked}
     beat_at = _parse_time(row["beat_at"], "beat_at")
     _parse_time(row["started_at"], "started_at")
     if row["state"] not in ("running", "stopped") or row["phase"] not in ("checking", "waiting", "stopped"):
@@ -678,7 +729,7 @@ def watcher_status(connection: sqlite3.Connection, now: datetime | None = None) 
         "state": row["state"], "phase": row["phase"], "interval": row["interval"],
         "started_at": row["started_at"], "beat_at": row["beat_at"], "rounds": row["rounds"],
         "due_at": due_at, "late": late, "stale": row["state"] == "running" and quiet_seconds >= STALE_AFTER,
-        "quiet_seconds": quiet_seconds, "pid": pid,
+        "quiet_seconds": quiet_seconds, "pid": pid, "locked": locked,
     }
 
 

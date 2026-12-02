@@ -560,6 +560,50 @@ class WatcherTests(unittest.TestCase):
             held.close()
         self.assertEqual(monitor.watcher_status(self.connection)["state"], "absent")
 
+    def test_locked_follows_the_kernel_lock_and_does_not_take_it(self):
+        self.assertIs(monitor.watcher_status(self.connection)["locked"], False)
+        self.assertFalse(monitor._watch_lock_path(self.database).exists())
+        # A file left behind, with nobody holding it, is not a running watcher.
+        monitor._watch_lock_path(self.database).touch()
+        self.assertIs(monitor.watcher_status(self.connection)["locked"], False)
+        held = monitor._try_watch_lock(self.database)
+        self.addCleanup(held.close)
+        self.assertIs(monitor.watcher_status(self.connection)["locked"], True)
+        # The observation must not steal the lock a watch is holding.
+        self.assertIsNone(monitor._try_watch_lock(self.database))
+        code, output, errors = self.cli("watcher")
+        self.assertEqual((code, errors), (0, ""))
+        self.assertIs(json.loads(output)["locked"], True)
+        held.close()
+        self.assertIs(monitor.watcher_status(self.connection)["locked"], False)
+        self.assertTrue(monitor._watch_lock_path(self.database).is_file())
+
+    def test_only_an_exclusive_flock_on_that_file_counts_as_held(self):
+        token = "fe:20:339567"
+        other = "\n".join([
+            f"1: POSIX  ADVISORY  WRITE 10 {token} 0 EOF",
+            f"2: FLOCK  ADVISORY  READ 11 {token} 0 EOF",
+            "3: FLOCK  ADVISORY  WRITE 12 00:01:2 0 EOF",
+            f"4: -> FLOCK  ADVISORY  WRITE 13 {token} 0 EOF",
+        ])
+        self.assertIs(monitor._proc_locks_holds(other, token), False)
+        self.assertIs(monitor._proc_locks_holds(f"5: FLOCK  ADVISORY  WRITE 14 {token} 0 EOF\n", token), True)
+
+    def test_an_unreadable_lock_table_is_unknown(self):
+        monitor._watch_lock_path(self.database).touch()
+        with patch.object(monitor, "_read_proc_locks", side_effect=OSError("denied")):
+            self.assertIsNone(monitor._watch_lock_held(self.database))
+            self.assertIsNone(monitor.watcher_status(self.connection)["locked"])
+        real_stat = Path.stat
+
+        def refuse_lock_stat(path, *args, **kwargs):
+            if str(path).endswith(".watcher.lock"):
+                raise PermissionError("denied")
+            return real_stat(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", refuse_lock_stat):
+            self.assertIsNone(monitor._watch_lock_held(self.database))
+
     def read_watcher(self):
         with closing(api.read_only(self.database)) as reader:
             return monitor.watcher_status(reader)
