@@ -132,7 +132,8 @@ def make_server(database: Path, host: str, port: int, store) -> ThreadingHTTPSer
             except sqlite3.Error as error:
                 print(f"Storage error: {error}", file=sys.stderr)
                 return self.reply(500, {"error": "The database could not be read."})
-            # `/api/health` is a probe: 200 while the watcher is beating, 503 when it is not.
+            # `/api/health` is a probe: 200 while the watcher is beating and its lock is held,
+            # 503 when it is not. A lock this machine cannot see leaves the decision to the beat.
             status = 503 if parts.path == "/api/health" and not body["ok"] else 200
             self.reply(status, body)
 

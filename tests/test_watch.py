@@ -239,6 +239,9 @@ class WatchProcessTests(unittest.TestCase):
                     self.assertEqual(monitor.watcher_status(connection)["state"], "running")
                 finally:
                     connection.close()
+                alive = subprocess.run([*command, "health"], capture_output=True, text=True, timeout=10)
+                self.assertEqual(alive.returncode, 0, alive.stderr)
+                self.assertIs(json.loads(alive.stdout)["locked"], True)
                 process.kill()
                 process.communicate(timeout=5)
             finally:
@@ -246,7 +249,14 @@ class WatchProcessTests(unittest.TestCase):
                     process.kill()
                     process.communicate(timeout=5)
             # The kill does not unwind, so the beat is still fresh. The lock is gone
-            # with the process, and a new watch starts without waiting out the beat.
+            # with the process, and the probe fails without waiting for the beat to go stale.
+            killed = subprocess.run([*command, "health"], capture_output=True, text=True, timeout=10)
+            self.assertEqual(killed.returncode, 1, killed.stderr)
+            report = json.loads(killed.stdout)
+            self.assertEqual((report["ok"], report["state"], report["stale"], report["locked"]),
+                             (False, "running", False, False))
+            self.assertLess(report["quiet_seconds"], monitor.STALE_AFTER)
+            # A new watch starts without waiting out the beat.
             third = subprocess.run([*command, "watch", "--interval", "1", "--count", "1"],
                                    capture_output=True, text=True, timeout=10)
             self.assertEqual(third.returncode, 0, third.stderr)

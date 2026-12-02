@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -559,6 +561,58 @@ class WatcherTests(unittest.TestCase):
         finally:
             held.close()
         self.assertEqual(monitor.watcher_status(self.connection)["state"], "absent")
+
+    def test_locked_follows_the_kernel_lock_and_does_not_take_it(self):
+        self.assertIs(monitor.watcher_status(self.connection)["locked"], False)
+        self.assertFalse(monitor._watch_lock_path(self.database).exists())
+        # A file left behind, with nobody holding it, is not a running watcher.
+        monitor._watch_lock_path(self.database).touch()
+        self.assertIs(monitor.watcher_status(self.connection)["locked"], False)
+        held = monitor._try_watch_lock(self.database)
+        self.addCleanup(held.close)
+        self.assertIs(monitor.watcher_status(self.connection)["locked"], True)
+        # The observation must not steal the lock a watch is holding.
+        self.assertIsNone(monitor._try_watch_lock(self.database))
+        code, output, errors = self.cli("watcher")
+        self.assertEqual((code, errors), (0, ""))
+        self.assertIs(json.loads(output)["locked"], True)
+        held.close()
+        self.assertIs(monitor.watcher_status(self.connection)["locked"], False)
+        self.assertTrue(monitor._watch_lock_path(self.database).is_file())
+
+    def test_another_process_sees_the_lock_and_does_not_take_it(self):
+        if not monitor._ofd_available():
+            self.skipTest("this machine cannot ask about the lock without taking it")
+        held = monitor._try_watch_lock(self.database)
+        self.addCleanup(held.close)
+        probe = subprocess.run(
+            [sys.executable, "-c",
+             "import sys\nfrom pathlib import Path\nimport monitor\n"
+             "print(monitor._watch_lock_held(Path(sys.argv[1])))\n",
+             str(self.database)],
+            capture_output=True, text=True, timeout=10, check=False,
+            cwd=Path(monitor.__file__).resolve().parent,
+        )
+        self.assertEqual((probe.returncode, probe.stdout.strip()), (0, "True"), probe.stderr)
+        # The other process asked without becoming the holder.
+        self.assertIsNone(monitor._try_watch_lock(self.database))
+
+    def test_a_lock_that_cannot_be_asked_about_is_unknown(self):
+        monitor._watch_lock_path(self.database).touch()
+        with patch.object(monitor, "_ofd_lock_held", side_effect=OSError("denied")):
+            self.assertIsNone(monitor._watch_lock_held(self.database))
+            self.assertIsNone(monitor.watcher_status(self.connection)["locked"])
+        if not monitor._ofd_available():
+            return
+        real_open = os.open
+
+        def refuse_lock_open(file, flags, *args, **kwargs):
+            if str(file).endswith(".watcher.lock"):
+                raise PermissionError("denied")
+            return real_open(file, flags, *args, **kwargs)
+
+        with patch.object(monitor.os, "open", refuse_lock_open):
+            self.assertIsNone(monitor._watch_lock_held(self.database))
 
     def read_watcher(self):
         with closing(api.read_only(self.database)) as reader:

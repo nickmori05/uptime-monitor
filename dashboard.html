@@ -48,7 +48,7 @@ td.url { overflow-wrap: anywhere; min-width: 14em; }
 
 <p class="note">Saved observations from the last 100 checks per URL, refreshed every 30 seconds.
 Open incidents use each target's saved thresholds, the same ones alerts use.
-The watcher line reads the heartbeat from the last watch run: checking, waiting, late, stale, or stopped, and the pid when one was recorded.
+The watcher line reads the heartbeat from the last watch run: checking, waiting, late, stale, stopped, or not holding its lock, and the pid when one was recorded.
 A target marked (paused) is kept, with its settings and history, and is not checked until unpaused.
 Observations describe past checks, not whether an endpoint is up right now.</p>
 
@@ -106,6 +106,9 @@ function describeWatcher(watcher) {
   const pid = pidText(watcher);
   if (watcher.state === "stopped") {
     return [`Watcher stopped ${roundsText(watcher.rounds)}. Last beat ${beat}.${pid}`, ""];
+  }
+  if (watcher.locked === false) {
+    return [`Watcher is not holding the lock. Last beat ${ago(watcher.quiet_seconds)} ago.${pid}`, "down"];
   }
   if (watcher.stale) {
     const overdue = watcher.late ? ` The next round was due ${when(watcher.due_at)}.` : "";

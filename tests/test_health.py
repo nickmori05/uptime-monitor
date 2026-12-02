@@ -53,37 +53,55 @@ class WatcherHealthTests(unittest.TestCase):
         self.save_beat(**beat)
         return monitor.watcher_health(self.connection, now=WHEN)
 
-    def test_only_a_running_watcher_that_is_still_beating_is_ok(self):
-        absent = monitor.watcher_health(self.connection, now=WHEN)
-        self.assertEqual(absent, {"ok": False, "state": "absent", "stale": False, "quiet_seconds": None})
-        fresh = self.health_at(seconds_ago=4)
-        self.assertEqual(fresh, {"ok": True, "state": "running", "stale": False, "quiet_seconds": 4})
-        self.assertEqual(self.health_at(seconds_ago=14.9),
-                         {"ok": True, "state": "running", "stale": False, "quiet_seconds": 14})
-        self.assertEqual(self.health_at(seconds_ago=15),
-                         {"ok": False, "state": "running", "stale": True, "quiet_seconds": 15})
-        self.assertEqual(self.health_at(state="stopped", phase="stopped", seconds_ago=4),
-                         {"ok": False, "state": "stopped", "stale": False, "quiet_seconds": 4})
-        # A clock behind the beat is not stale, so the watcher still counts as alive.
-        self.assertEqual(self.health_at(seconds_ago=-5),
-                         {"ok": True, "state": "running", "stale": False, "quiet_seconds": 0})
+    def hold_lock(self):
+        held = monitor._try_watch_lock(self.database)
+        self.addCleanup(held.close)
+        return held
 
-    def test_a_late_wait_stays_ok_while_the_beat_is_fresh(self):
+    def test_only_a_running_watcher_that_is_still_beating_and_holding_the_lock_is_ok(self):
+        absent = monitor.watcher_health(self.connection, now=WHEN)
+        self.assertEqual(absent, {"ok": False, "state": "absent", "stale": False, "quiet_seconds": None,
+                                  "locked": False})
+        self.assertFalse(monitor._watch_lock_path(self.database).exists())
+        # A fresh beat left by a process that no longer holds the lock is not alive.
+        released = self.health_at(seconds_ago=4)
+        self.assertEqual(released, {"ok": False, "state": "running", "stale": False, "quiet_seconds": 4,
+                                    "locked": False})
+        self.hold_lock()
+        fresh = self.health_at(seconds_ago=4)
+        self.assertEqual(fresh, {"ok": True, "state": "running", "stale": False, "quiet_seconds": 4,
+                                 "locked": True})
+        self.assertEqual(self.health_at(seconds_ago=14.9),
+                         {"ok": True, "state": "running", "stale": False, "quiet_seconds": 14, "locked": True})
+        self.assertEqual(self.health_at(seconds_ago=15),
+                         {"ok": False, "state": "running", "stale": True, "quiet_seconds": 15, "locked": True})
+        self.assertEqual(self.health_at(state="stopped", phase="stopped", seconds_ago=4),
+                         {"ok": False, "state": "stopped", "stale": False, "quiet_seconds": 4, "locked": True})
+        # A clock behind the beat is not stale, so a watcher that holds the lock still counts as alive.
+        self.assertEqual(self.health_at(seconds_ago=-5),
+                         {"ok": True, "state": "running", "stale": False, "quiet_seconds": 0, "locked": True})
+
+    def test_a_late_wait_stays_ok_while_the_beat_is_fresh_and_the_lock_is_held(self):
+        self.hold_lock()
         due = (WHEN - timedelta(seconds=1)).isoformat()
         report = self.health_at(phase="waiting", due_at=due, seconds_ago=2)
-        self.assertEqual(report, {"ok": True, "state": "running", "stale": False, "quiet_seconds": 2})
+        self.assertEqual(report, {"ok": True, "state": "running", "stale": False, "quiet_seconds": 2,
+                                  "locked": True})
         self.assertIs(monitor.watcher_status(self.connection, now=WHEN)["late"], True)
         stale = self.health_at(phase="waiting", due_at=due, seconds_ago=15)
-        self.assertEqual(stale, {"ok": False, "state": "running", "stale": True, "quiet_seconds": 15})
+        self.assertEqual(stale, {"ok": False, "state": "running", "stale": True, "quiet_seconds": 15,
+                                 "locked": True})
         self.assertIs(monitor.watcher_status(self.connection, now=WHEN)["late"], True)
 
     def test_the_command_exits_with_the_report_and_does_not_change_the_beat(self):
         code, output, errors = self.cli("health")
         self.assertEqual((code, errors), (1, ""))
         self.assertEqual(json.loads(output), {"ok": False, "state": "absent", "stale": False,
-                                               "quiet_seconds": None})
+                                               "quiet_seconds": None, "locked": False})
         self.assertEqual(self.connection.execute("SELECT COUNT(*) FROM watcher").fetchone()[0], 0)
+        self.assertFalse(monitor._watch_lock_path(self.database).exists())
 
+        self.hold_lock()
         self.save_beat(seconds_ago=0)
         before = self.connection.execute("SELECT beat_at, rounds, phase FROM watcher").fetchone()
         with patch.object(monitor, "_now", return_value=WHEN):
@@ -91,6 +109,7 @@ class WatcherHealthTests(unittest.TestCase):
         self.assertEqual((code, errors), (0, ""))
         self.assertEqual(json.loads(output), monitor.watcher_health(self.connection, now=WHEN))
         self.assertIs(json.loads(output)["ok"], True)
+        self.assertIs(json.loads(output)["locked"], True)
         after = self.connection.execute("SELECT beat_at, rounds, phase FROM watcher").fetchone()
         self.assertEqual(tuple(after), tuple(before))
 
@@ -99,7 +118,8 @@ class WatcherHealthTests(unittest.TestCase):
             code, output, errors = self.cli("health")
         probe.assert_not_called()
         self.assertEqual((code, errors), (1, ""))
-        self.assertEqual(json.loads(output), {"ok": False, "state": "running", "stale": True, "quiet_seconds": 15})
+        self.assertEqual(json.loads(output), {"ok": False, "state": "running", "stale": True, "quiet_seconds": 15,
+                                               "locked": True})
 
         self.save_beat(state="stopped", phase="stopped", seconds_ago=1)
         with patch.object(monitor, "_now", return_value=WHEN):
@@ -107,6 +127,19 @@ class WatcherHealthTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(output)["state"], "stopped")
         self.assertIs(json.loads(output)["ok"], False)
+
+    def test_an_unreadable_lock_table_leaves_a_fresh_beat_ok(self):
+        self.save_beat(seconds_ago=4)
+        monitor._watch_lock_path(self.database).touch()
+        with patch.object(monitor, "_now", return_value=WHEN), \
+                patch.object(monitor, "_ofd_lock_held", side_effect=OSError("denied")):
+            report = monitor.watcher_health(self.connection, now=WHEN)
+            code, output, errors = self.cli("health")
+        self.assertEqual(report, {"ok": True, "state": "running", "stale": False, "quiet_seconds": 4,
+                                  "locked": None})
+        self.assertEqual((code, errors), (0, ""))
+        self.assertIs(json.loads(output)["locked"], None)
+        self.assertIs(json.loads(output)["ok"], True)
 
     def test_a_beat_that_is_not_a_timestamp_is_an_error(self):
         self.save_beat()
@@ -149,7 +182,7 @@ class WatcherHealthTests(unittest.TestCase):
         code, output, errors_text = self.cli("health")
         self.assertEqual((code, errors_text), (0, ""))
         self.assertIs(json.loads(output)["ok"], True)
-        self.assertEqual(json.loads(output)["state"], "running")
+        self.assertEqual((json.loads(output)["state"], json.loads(output)["locked"]), ("running", True))
         release.set()
         worker.join(5)
         self.assertFalse(worker.is_alive())
@@ -157,7 +190,8 @@ class WatcherHealthTests(unittest.TestCase):
         code, output, _errors = self.cli("health")
         self.assertEqual(code, 1)
         stopped = json.loads(output)
-        self.assertEqual((stopped["ok"], stopped["state"], stopped["stale"]), (False, "stopped", False))
+        self.assertEqual((stopped["ok"], stopped["state"], stopped["stale"], stopped["locked"]),
+                         (False, "stopped", False, False))
 
     def test_the_api_returns_200_while_the_watcher_beats_and_503_when_it_does_not(self):
         server = api.make_server(self.database, "127.0.0.1", 0, monitor)
@@ -178,7 +212,8 @@ class WatcherHealthTests(unittest.TestCase):
 
         status, body, headers = get("/api/health")
         self.assertEqual(status, 503)
-        self.assertEqual(body, {"ok": False, "state": "absent", "stale": False, "quiet_seconds": None})
+        self.assertEqual(body, {"ok": False, "state": "absent", "stale": False, "quiet_seconds": None,
+                                "locked": False})
         self.assertEqual(headers["Content-Type"], "application/json")
         self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertEqual(get("/api/health?verbose=1")[0], 400)
@@ -190,28 +225,40 @@ class WatcherHealthTests(unittest.TestCase):
         with patch.object(monitor, "_now", return_value=WHEN), patch.object(monitor, "probe") as probe:
             status, body, _headers = get("/api/health")
         probe.assert_not_called()
+        self.assertEqual(status, 503)
+        self.assertEqual(body, {"ok": False, "state": "running", "stale": False, "quiet_seconds": 3,
+                                "locked": False})
+        self.assertEqual(self.database.read_bytes(), before)
+
+        self.hold_lock()
+        with patch.object(monitor, "_now", return_value=WHEN), patch.object(monitor, "probe") as probe:
+            status, body, _headers = get("/api/health")
+        probe.assert_not_called()
         self.assertEqual(status, 200)
-        self.assertEqual(body, {"ok": True, "state": "running", "stale": False, "quiet_seconds": 3})
+        self.assertEqual(body, {"ok": True, "state": "running", "stale": False, "quiet_seconds": 3,
+                                "locked": True})
         self.assertEqual(self.database.read_bytes(), before)
 
         due = (WHEN - timedelta(seconds=1)).isoformat()
         self.save_beat(phase="waiting", due_at=due, seconds_ago=1)
         with patch.object(monitor, "_now", return_value=WHEN):
             status, body, _headers = get("/api/health")
-        self.assertEqual((status, body["ok"]), (200, True))
+        self.assertEqual((status, body["ok"], body["locked"]), (200, True, True))
         self.assertIs(monitor.watcher_status(self.connection, now=WHEN)["late"], True)
 
         self.save_beat(seconds_ago=15)
         with patch.object(monitor, "_now", return_value=WHEN):
             status, body, _headers = get("/api/health")
         self.assertEqual(status, 503)
-        self.assertEqual(body, {"ok": False, "state": "running", "stale": True, "quiet_seconds": 15})
+        self.assertEqual(body, {"ok": False, "state": "running", "stale": True, "quiet_seconds": 15,
+                                "locked": True})
 
         self.save_beat(state="stopped", phase="stopped")
         with patch.object(monitor, "_now", return_value=WHEN):
             status, body, _headers = get("/api/health")
         self.assertEqual(status, 503)
-        self.assertEqual((body["ok"], body["state"], body["stale"]), (False, "stopped", False))
+        self.assertEqual((body["ok"], body["state"], body["stale"], body["locked"]),
+                         (False, "stopped", False, True))
 
         with self.connection:
             self.connection.execute("UPDATE watcher SET beat_at = 'yesterday'")
