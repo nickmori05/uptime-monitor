@@ -39,7 +39,7 @@ options.
 | `run NAME`, `run-all` | Check one or every saved target once. |
 | `watch` | Check every saved target in repeated rounds, optionally sending alerts. |
 | `history`, `summary`, `incidents`, `alerts`, `webhooks`, `watcher` | Report on saved results without making requests. |
-| `health` | Exit 0 when the watcher is running and not stale. |
+| `health` | Exit 0 when the watcher is running, not stale, and holding its lock. |
 | `serve` | Serve the read-only JSON API and dashboard. |
 
 ### Checks
@@ -62,8 +62,8 @@ for headers. A check that passes its deadline is saved as `down` with the error
 
 Exit codes are shared by all commands: `0` success (or an `up` check), `1` a
 `down` check, `2` invalid input or a storage error, `130` Ctrl+C, and `143`
-SIGTERM. `health` uses `1` when the watcher is missing, stopped, or stale.
-A second `watch` on a database one already holds also exits `2`.
+SIGTERM. `health` uses `1` when the watcher is missing, stopped, stale, or not
+holding its lock. A second `watch` on a database one already holds also exits `2`.
 
 ### Targets
 
@@ -140,7 +140,7 @@ python3 monitor.py watcher
 {"state": "running", "phase": "waiting", "interval": 30.0,
  "started_at": "2026-11-13T12:00:00+00:00", "beat_at": "2026-11-13T12:01:02+00:00",
  "rounds": 2, "due_at": "2026-11-13T12:01:32+00:00", "late": false, "stale": false,
- "quiet_seconds": 4, "pid": 1234}
+ "quiet_seconds": 4, "pid": 1234, "locked": true}
 ```
 
 `watch` replaces one database row when it starts a round, when that round's checks
@@ -171,7 +171,8 @@ row shows the watcher is alive when history is not growing. `run` and `run-all`
 do not write it. The row is the latest run, not a log of earlier ones. A kill
 that does not unwind (SIGKILL) leaves whatever beat was written last. That is
 `late` only if the watcher was already `waiting`, and it is `stale` once 15
-seconds pass with no further beat, in either phase.
+seconds pass with no further beat, in either phase. `health` does not wait
+for that when it can see the lock is gone.
 
 While `watch` runs it holds an exclusive lock on a file beside the database,
 named by adding `.watcher.lock` to the database path. A second `watch` on that
@@ -181,8 +182,12 @@ one process are refused the same way. The lock is released after the stopped
 beat is written, and a kill releases it without that write, so a new `watch`
 can replace a killed watcher's row at once. It does not wait for the beat to
 go stale. The file can be left behind; it holds nothing, and the lock is the
-kernel's on this machine. Two machines that both open the file can both watch.
-`health` does not take the lock.
+kernel's on this machine. `watcher` reports `locked` from that kernel table.
+It does not take the lock or create the file. `locked` is false when the file
+is absent or no exclusive flock is listed, and null when the table cannot be
+read or the database is not a file. Two machines that both open the file can
+both watch, and each sees only its own kernel. `health` does not take the lock
+either.
 
 A slow round that is still running keeps beating, so it is not `stale`: a check
 without a deadline can sit in DNS, and a round of many slow checks has no
@@ -195,16 +200,21 @@ python3 monitor.py health
 ```
 
 ```json
-{"ok": true, "state": "running", "stale": false, "quiet_seconds": 4}
+{"ok": true, "state": "running", "stale": false, "quiet_seconds": 4, "locked": true}
 ```
 
 `health` is the probe a supervisor can run. It exits `0` when `state` is
-`running` and `stale` is false, and `1` otherwise: no watcher has written a
-row, the last one stopped, or a running one has been quiet for 15 seconds.
+`running`, `stale` is false, and `locked` is not false, and `1` otherwise: no
+watcher has written a row, the last one stopped, a running one has been quiet
+for 15 seconds, or the beat says running but this machine does not see the
+lock held. A kill releases the lock without writing `stopped`, so the probe
+fails while the row can still be fresh. `locked` is the same value `watcher`
+reports. It is null when this machine cannot read the kernel lock table or the
+database is not a file, and the probe then stays with the beat alone.
 `quiet_seconds` is the same whole seconds `watcher` reports, or `null` when
 no watcher has run. A wait that is `late` is still `ok` while the beat is
-fresh. The next round is overdue, and the process is still writing; `late`
-shows on `watcher`, not in this result.
+fresh and the lock is held. The next round is overdue, and the process is
+still writing; `late` shows on `watcher`, not in this result.
 
 It makes no request and does not change the heartbeat. A beat that is not a
 timestamp is an error and exits `2`, as it does for `watcher`.
@@ -422,13 +432,14 @@ token, so `/api/targets` shows a target's own webhook only as `"webhook"`, and
 included, the same `true` or `false` as the `targets` command. Invalid or
 unknown parameters return `400`, unknown paths `404`, and other methods `405`.
 `GET /api/health` returns the same JSON as `health`, with status `200` when
-the watcher is running and not stale and `503` otherwise.
+the watcher is running, not stale, and `locked` is not false, and `503`
+otherwise.
 
 `/` serves `dashboard.html`: a single static page that lists each target's
 latest result, recent up/down counts, average latency, incident thresholds,
 open incidents, and each alert webhook's health, says whether the watcher is
-checking, waiting, late, stale, or stopped, shows its pid when one was recorded,
-and refreshes every 30 seconds.
+checking, waiting, late, stale, stopped, or not holding its lock, shows its
+pid when one was recorded, and refreshes every 30 seconds.
 The open incidents are the ones `incidents` reports with no counts given, so
 they match alerts. The endpoints table shows each target's saved counts:
 `default` when both are unset, and otherwise that target's name with the counts
@@ -468,6 +479,8 @@ The service runs `health` every 15 seconds
 (`python monitor.py --database /data/checks.sqlite3 health`), waits 15
 seconds before failed checks count, and is unhealthy after three failures.
 The check reads the volume, so it follows the watcher in that container.
+It also reads the lock, so it fails as soon as that process is gone, while
+the beat can still be fresh.
 The image's default command is `--help` and the same image runs one-off
 commands, so the check is on this service rather than in the Dockerfile.
 
@@ -493,6 +506,8 @@ and `watcher` (a single row for the latest `watch` run, including the pid of
 the process that wrote it, replaced when the next one starts). A beat saved
 before pids were recorded gains a null pid. `watch` also holds an exclusive
 lock on a file beside the database until it exits; that file is not a table.
+`watcher` and `health` read whether that lock is held from the kernel lock
+table. They do not take it, and they do not create the file.
 Incidents and summaries are derived from `checks` on demand rather than stored,
 and checks are ordered by row ID rather than by timestamp, so a clock change
 can't reorder history. `connect` creates missing tables and columns, so
@@ -547,9 +562,15 @@ returns, `run` and `run-all` do not write the row, an older database reads as
 that is not a positive integer is an error, a second watch in the same process
 or one that finds the lock held exits without changing the row, and a watch
 whose process was killed can be replaced at once, and Ctrl+C or SIGTERM records
-`stopped`), and `health` (exit `0`
-only while a watcher is running and not stale, including a late wait; exit
-`1` when it is absent, stopped, or stale; exit `2` when the beat is not a
+`stopped`), `locked` on that report (true while the exclusive flock is held,
+false when the file is absent or nobody holds it, null when the kernel lock
+table cannot be read, and reading it does not take the lock or create the
+file), and `health` (exit `0`
+only while a watcher is running, not stale, and `locked` is not false, including
+a late wait that still holds the lock; exit `1` when it is absent, stopped,
+stale, or a fresh running beat whose lock is not held, including a kill that
+leaves the row fresh; exit `0` for a fresh beat when the lock table cannot be
+read; exit `2` when the beat is not a
 timestamp or the database cannot be opened; the beat is left unchanged;
 `/api/health` is `200` or `503` for the same report, read-only, and `400`
 for a bad beat).
@@ -573,10 +594,11 @@ cleared, and a paused target left out of `watch` and `run-all`, checked by
 `run` while it stays paused, then checked again on the next `watch` round after
 it is unpaused, and after that watch the `watcher` report is `stopped` with
 that one round and not stale, which `/api/watcher` agrees with. `health`
-exits `0` while the detached watcher is running, a second `watch` in another
+exits `0` while the detached watcher is running, and from another container
+reports `locked` true; a second `watch` in another
 container exits `2` and leaves that beat running, and `health` exits `1` after
-this stopped watch, when `/api/health` returns `503`. Everything it
-creates is removed afterward.
+this stopped watch, with `locked` false, when `/api/health` returns `503`.
+Everything it creates is removed afterward.
 
 GitHub Actions runs `ruff check`, the unit tests and the reliability report on
 Python 3.10 and 3.14, and the Docker smoke test. Lint settings are in
@@ -637,8 +659,13 @@ same on every run; timings, and how many kills land and where, vary.
   beside the database, including another container on the same machine. The
   lock does not cross machines: two hosts that open the same file can both
   watch, and each will overwrite the row. A kill releases the lock without
-  writing `stopped`, so the next `watch` replaces a fresh beat. `pid` is the
-  process id in the watcher's own namespace, which is not the host's pid for a
+  writing `stopped`. `health` on this machine then fails at once, because
+  `locked` is false, and the next `watch` can replace that fresh beat. Where
+  the kernel lock table cannot be read, `locked` is null and `health` waits
+  for the beat to go stale. `locked` is what this machine's kernel reports, so
+  a reader on another machine sees it false while a watcher elsewhere is still
+  beating. `pid` is the process id in the watcher's own namespace, which is not
+  the host's pid for a
   container, and it is null on a row saved before pids were recorded. While a
   watcher runs it rewrites `beat_at` every 5
   seconds, so `quiet_seconds` stays small through a slow check, the alert
@@ -652,10 +679,12 @@ same on every run; timings, and how many kills land and where, vary.
   `beat_at`. A machine that cannot run the pulse for 15 seconds looks stale
   while it is still alive. The pulse does not say which check the round is on,
   only that the process can still write.
-- `health` and `/api/health` report that heartbeat, not whether a target is
-  up. They succeed only while a watcher is `running` and not `stale`. A
-  watcher that has not started, has stopped, or has been quiet for 15 seconds
-  fails the probe, and a late wait does not. Nothing restarts it. The Compose
+- `health` and `/api/health` report that heartbeat and whether this machine
+  sees the lock held, not whether a target is up. They succeed only while a
+  watcher is `running`, not `stale`, and `locked` is not false. A watcher that
+  has not started, has stopped, has been quiet for 15 seconds, or has lost the
+  lock fails the probe. A late wait does not, while the lock is held. When the
+  lock cannot be observed, a fresh beat is enough. Nothing restarts it. The Compose
   check runs in the watcher container against that container's database; a
   watcher using another file is invisible to it. `serve` answering `503` is
   up; a `serve` process that has stopped does not answer.
@@ -749,3 +778,12 @@ and so are these:
     reports the pid. The written list ended at the health probe. This follows
     that: the probe reads one row, and a second `watch` used to overwrite it
     while the first was still beating.
+12. ~~Fail the health probe when the watcher's lock is gone.~~ Done:
+    `watcher` reports `locked`, read from the kernel lock table without taking
+    the lock. `health` and `GET /api/health` are not ok when a running beat's
+    lock is not held, so a kill fails the probe without waiting for the beat
+    to go stale. The dashboard says the lock is not held. When the table cannot
+    be read, `locked` is null and the probe stays with the beat. The written
+    list ended at the single-watcher lock. This follows that: the lock is
+    released the moment the process is gone, and the beat can stay fresh for
+    up to 15 seconds after that.
