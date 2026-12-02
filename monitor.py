@@ -734,18 +734,23 @@ def watcher_status(connection: sqlite3.Connection, now: datetime | None = None) 
 
 
 def watcher_health(connection: sqlite3.Connection, now: datetime | None = None) -> dict:
-    """Say whether a watcher is running and has beaten within `STALE_AFTER` seconds.
+    """Say whether a watcher is running, still beating, and still holding its lock.
 
-    `ok` is true only then. A wait past `due_at` stays ok: that is `late` on
-    `watcher_status`, and it means the next round is overdue, not that the
-    process has stopped writing. `now` is passed through to `watcher_status`.
+    `ok` is true only when it is running and not stale, and `locked` is not false.
+    A lock this machine cannot see (`locked` null) leaves the decision to the beat.
+    A fresh beat whose lock is gone is not ok: a kill releases the lock without
+    writing `stopped`, and the row can stay fresh for `STALE_AFTER` seconds.
+    A wait past `due_at` stays ok while the beat is fresh and the lock is held.
+    That is `late` on `watcher_status`: the next round is overdue, and the process
+    is still there. `now` is passed through to `watcher_status`.
     """
     status = watcher_status(connection, now)
     return {
-        "ok": status["state"] == "running" and not status["stale"],
+        "ok": status["state"] == "running" and not status["stale"] and status["locked"] is not False,
         "state": status["state"],
         "stale": status["stale"],
         "quiet_seconds": status["quiet_seconds"],
+        "locked": status["locked"],
     }
 
 
@@ -940,7 +945,7 @@ def parser() -> argparse.ArgumentParser:
                            help="With --pending, leave out incidents a watcher with --skip-resolved would skip")
     commands.add_parser("webhooks", help="Show each alert webhook's last success, last failure, and queued alerts")
     commands.add_parser("watcher", help="Show whether the watcher is checking, waiting, late, stale, or stopped")
-    commands.add_parser("health", help="Exit 0 when the watcher is running and not stale")
+    commands.add_parser("health", help="Exit 0 when the watcher is running, not stale, and holding its lock")
     incidents = commands.add_parser("incidents", help="Report incidents from saved checks")
     incidents.add_argument("--url", type=url_argument, help="Only report this exact URL")
     incidents.add_argument("--state", choices=("open", "resolved"), help="Only report open or resolved incidents")

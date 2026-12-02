@@ -83,12 +83,14 @@ def main():
             time.sleep(0.2)
         alive = json.loads(command("health"))
         assert alive["ok"] is True and alive["state"] == "running" and alive["stale"] is False, alive
+        assert alive["locked"] is True, alive
         assert isinstance(alive["quiet_seconds"], int) and alive["quiet_seconds"] < 15, alive
         print("Watcher health while running passed.", flush=True)
         # This container shares the volume, so the lock the service holds must keep it out.
         command("watch", "--interval", "30", "--count", "1", expected=2)
         still = json.loads(command("health"))
         assert still["ok"] is True and still["state"] == "running" and still["stale"] is False, still
+        assert still["locked"] is True, still
         print("A second watch is refused while the first holds the lock.", flush=True)
         run(["stop", "--timeout", "5", "monitor"])
         container = run(["ps", "--all", "--quiet", "monitor"]).strip()
@@ -268,8 +270,8 @@ def main():
 
         # That watcher has stopped, so the probe fails on the command and on the API.
         stopped_health = json.loads(command("health", expected=1))
-        assert (stopped_health["ok"], stopped_health["state"], stopped_health["stale"]) == (
-            False, "stopped", False), stopped_health
+        assert (stopped_health["ok"], stopped_health["state"], stopped_health["stale"],
+                stopped_health["locked"]) == (False, "stopped", False, False), stopped_health
         assert stopped_health["quiet_seconds"] >= 0, stopped_health
         health_py = (
             "import sys, urllib.error, urllib.request\n"
@@ -284,7 +286,8 @@ def main():
         reported = run(["exec", "-T", "fixture", "python", "-c", health_py, api + "/health"]).splitlines()
         assert reported[0] == "503", reported
         body = json.loads("".join(reported[1:]))
-        assert (body["ok"], body["state"], body["stale"]) == (False, "stopped", False), body
+        assert (body["ok"], body["state"], body["stale"], body["locked"]) == (
+            False, "stopped", False, False), body
         print("Watcher health when stopped passed.", flush=True)
     finally:
         subprocess.run(["docker", "rm", "--force", f"{project}-api"],
