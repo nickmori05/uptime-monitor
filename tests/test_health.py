@@ -132,7 +132,7 @@ class WatcherHealthTests(unittest.TestCase):
         self.save_beat(seconds_ago=4)
         monitor._watch_lock_path(self.database).touch()
         with patch.object(monitor, "_now", return_value=WHEN), \
-                patch.object(monitor, "_read_proc_locks", side_effect=OSError("denied")):
+                patch.object(monitor, "_ofd_lock_held", side_effect=OSError("denied")):
             report = monitor.watcher_health(self.connection, now=WHEN)
             code, output, errors = self.cli("health")
         self.assertEqual(report, {"ok": True, "state": "running", "stale": False, "quiet_seconds": 4,

@@ -3,8 +3,10 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
+import ctypes
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
+import errno
 import fcntl
 import http.client
 import json
@@ -546,63 +548,90 @@ def _watch_lock_path(database: Path) -> Path:
     return Path(str(database) + ".watcher.lock")
 
 
+class _OfdLock(ctypes.Structure):
+    """Linux `struct flock` with 64-bit offsets. The layout's padding comes from ctypes."""
+
+    _fields_ = (
+        ("l_type", ctypes.c_short),
+        ("l_whence", ctypes.c_short),
+        ("l_start", ctypes.c_longlong),
+        ("l_len", ctypes.c_longlong),
+        ("l_pid", ctypes.c_int),
+    )
+
+
+def _ofd_available() -> bool:
+    """Return whether this machine can place and query an open-file-description lock."""
+    return hasattr(fcntl, "F_OFD_SETLK") and hasattr(fcntl, "F_OFD_GETLK")
+
+
+def _ofd_bytes(lock_type: int) -> bytes:
+    """Describe one whole-file lock. A length of 0 runs to the end of the file."""
+    return bytes(_OfdLock(lock_type, os.SEEK_SET, 0, 0, 0))
+
+
 def _try_watch_lock(database: Path):
     """Take the exclusive lock beside `database`, or return None when another process holds it.
 
     The returned file stays open until this watch exits. Closing it releases the lock,
     and so does the process exiting, including a kill. The file may be left behind.
+    The lock is an open-file-description lock where the machine has one, so another
+    container on this machine can see it. Otherwise it is a process-wide flock.
     """
     path = _watch_lock_path(database)
     path.parent.mkdir(parents=True, exist_ok=True)
     handle = path.open("a+b")
     try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+        if _ofd_available():
+            fcntl.fcntl(handle.fileno(), fcntl.F_OFD_SETLK, _ofd_bytes(fcntl.F_WRLCK))
+        else:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
         handle.close()
-        return None
+        # EAGAIN and EACCES both mean some other description already holds the lock.
+        if error.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+            return None
+        raise
     except Exception:
         handle.close()
         raise
     return handle
 
 
-def _read_proc_locks() -> str:
-    """Return the kernel lock table. A failure means the lock cannot be observed."""
-    return Path("/proc/locks").read_text(encoding="utf-8")
+def _ofd_lock_held(fd: int) -> bool:
+    """Return whether an exclusive lock on `fd`'s file would conflict. Does not place one.
 
-
-def _proc_locks_holds(text: str, token: str) -> bool:
-    """Return whether `text` lists an exclusive flock on `token` (`major:minor:inode`)."""
-    for line in text.splitlines():
-        parts = line.split()
-        # Holder lines are "id: FLOCK ADVISORY WRITE pid major:minor:inode start end".
-        # A blocked waiter starts with "->" and shifts those fields, so it does not match.
-        if len(parts) >= 6 and parts[1] == "FLOCK" and parts[3] == "WRITE" and parts[5] == token:
-            return True
-    return False
+    The descriptor must not be the one that holds the lock: a description does not
+    conflict with itself.
+    """
+    reported = fcntl.fcntl(fd, fcntl.F_OFD_GETLK, _ofd_bytes(fcntl.F_WRLCK))
+    return _OfdLock.from_buffer_copy(reported).l_type != fcntl.F_UNLCK
 
 
 def _watch_lock_held(database: Path) -> bool | None:
     """Return whether some process holds the exclusive lock beside `database`.
 
-    False when the lock file is absent or the kernel lists no exclusive flock on it.
-    None when the file cannot be statted or the kernel lock table cannot be read,
-    so a caller can leave the beat to decide. This does not open the lock and does
-    not create the file.
+    False when the lock file is absent or no exclusive lock is held on it.
+    None when the file cannot be opened, or when this machine cannot ask without
+    taking the lock, so a caller can leave the beat to decide. The ask opens the
+    file on its own and does not create it. Another container on this machine can
+    see a lock placed here.
     """
     path = _watch_lock_path(database)
+    if not _ofd_available():
+        return None if path.exists() else False
     try:
-        info = path.stat()
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
     except FileNotFoundError:
         return False
     except OSError:
         return None
-    token = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
     try:
-        text = _read_proc_locks()
+        return _ofd_lock_held(descriptor)
     except OSError:
         return None
-    return _proc_locks_holds(text, token)
+    finally:
+        os.close(descriptor)
 
 
 def _watch_lock_state(connection: sqlite3.Connection) -> bool | None:
@@ -691,8 +720,9 @@ def watcher_status(connection: sqlite3.Connection, now: datetime | None = None) 
     when a running watcher has been quiet for `STALE_AFTER` seconds. `pid` is the
     process that wrote the row, or null when that row predates pids. `locked` is
     whether some process holds the exclusive lock beside the database: false when
-    the file is absent or the kernel lists no exclusive flock on it, and null when
-    that cannot be told. The read does not take the lock or create the file.
+    the file is absent or the lock is not held, and null when that cannot be told.
+    The read does not take the lock or create the file. Another container on this
+    machine can see it.
     """
     locked = _watch_lock_state(connection)
     if now is None:

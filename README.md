@@ -182,12 +182,13 @@ one process are refused the same way. The lock is released after the stopped
 beat is written, and a kill releases it without that write, so a new `watch`
 can replace a killed watcher's row at once. It does not wait for the beat to
 go stale. The file can be left behind; it holds nothing, and the lock is the
-kernel's on this machine. `watcher` reports `locked` from that kernel table.
-It does not take the lock or create the file. `locked` is false when the file
-is absent or no exclusive flock is listed, and null when the table cannot be
-read or the database is not a file. Two machines that both open the file can
-both watch, and each sees only its own kernel. `health` does not take the lock
-either.
+kernel's on this machine. `watcher` reports `locked` by asking, on its own
+open of that file, whether the exclusive lock is already held. The ask does
+not place a lock or create the file, and another container on this machine
+can see it. `locked` is false when the file is absent or the lock is not
+held, and null when that question cannot be asked or the database is not a
+file. Two machines that both open the file can both watch, and each sees
+only its own kernel. `health` does not take the lock either.
 
 A slow round that is still running keeps beating, so it is not `stale`: a check
 without a deadline can sit in DNS, and a round of many slow checks has no
@@ -209,7 +210,7 @@ watcher has written a row, the last one stopped, a running one has been quiet
 for 15 seconds, or the beat says running but this machine does not see the
 lock held. A kill releases the lock without writing `stopped`, so the probe
 fails while the row can still be fresh. `locked` is the same value `watcher`
-reports. It is null when this machine cannot read the kernel lock table or the
+reports. It is null when this machine cannot ask about that lock or the
 database is not a file, and the probe then stays with the beat alone.
 `quiet_seconds` is the same whole seconds `watcher` reports, or `null` when
 no watcher has run. A wait that is `late` is still `ok` while the beat is
@@ -506,8 +507,8 @@ and `watcher` (a single row for the latest `watch` run, including the pid of
 the process that wrote it, replaced when the next one starts). A beat saved
 before pids were recorded gains a null pid. `watch` also holds an exclusive
 lock on a file beside the database until it exits; that file is not a table.
-`watcher` and `health` read whether that lock is held from the kernel lock
-table. They do not take it, and they do not create the file.
+`watcher` and `health` ask whether that lock is held without taking it, and
+they do not create the file. Another container on this machine can see it.
 Incidents and summaries are derived from `checks` on demand rather than stored,
 and checks are ordered by row ID rather than by timestamp, so a clock change
 can't reorder history. `connect` creates missing tables and columns, so
@@ -562,10 +563,10 @@ returns, `run` and `run-all` do not write the row, an older database reads as
 that is not a positive integer is an error, a second watch in the same process
 or one that finds the lock held exits without changing the row, and a watch
 whose process was killed can be replaced at once, and Ctrl+C or SIGTERM records
-`stopped`), `locked` on that report (true while the exclusive flock is held,
-false when the file is absent or nobody holds it, null when the kernel lock
-table cannot be read, and reading it does not take the lock or create the
-file), and `health` (exit `0`
+`stopped`), `locked` on that report (true while the exclusive lock is held,
+false when the file is absent or nobody holds it, null when the lock cannot
+be asked about, and asking does not take the lock or create the file; another
+process on this machine can see it), and `health` (exit `0`
 only while a watcher is running, not stale, and `locked` is not false, including
 a late wait that still holds the lock; exit `1` when it is absent, stopped,
 stale, or a fresh running beat whose lock is not held, including a kill that
@@ -661,7 +662,7 @@ same on every run; timings, and how many kills land and where, vary.
   watch, and each will overwrite the row. A kill releases the lock without
   writing `stopped`. `health` on this machine then fails at once, because
   `locked` is false, and the next `watch` can replace that fresh beat. Where
-  the kernel lock table cannot be read, `locked` is null and `health` waits
+  the lock cannot be asked about, `locked` is null and `health` waits
   for the beat to go stale. `locked` is what this machine's kernel reports, so
   a reader on another machine sees it false while a watcher elsewhere is still
   beating. `pid` is the process id in the watcher's own namespace, which is not
@@ -779,8 +780,9 @@ and so are these:
     that: the probe reads one row, and a second `watch` used to overwrite it
     while the first was still beating.
 12. ~~Fail the health probe when the watcher's lock is gone.~~ Done:
-    `watcher` reports `locked`, read from the kernel lock table without taking
-    the lock. `health` and `GET /api/health` are not ok when a running beat's
+    `watcher` reports `locked`, by asking whether the exclusive lock is held
+    without taking it. Another container on this machine can see the answer.
+    `health` and `GET /api/health` are not ok when a running beat's
     lock is not held, so a kill fails the probe without waiting for the beat
     to go stale. The dashboard says the lock is not held. When the table cannot
     be read, `locked` is null and the probe stays with the beat. The written
