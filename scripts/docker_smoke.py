@@ -1,5 +1,6 @@
 """Build the image and check the watcher, alerts, API, and dashboard end to end with Docker Compose."""
 
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -95,6 +96,17 @@ def main():
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"Watcher did not produce its first batch: {logs}")
             time.sleep(0.2)
+        alive = json.loads(command("health"))
+        assert alive["ok"] is True and alive["state"] == "running" and alive["stale"] is False, alive
+        assert alive["locked"] is True, alive
+        assert isinstance(alive["quiet_seconds"], int) and alive["quiet_seconds"] < 15, alive
+        print("Watcher health while running passed.", flush=True)
+        # This container shares the volume, so the lock the service holds must keep it out.
+        command("watch", "--interval", "30", "--count", "1", expected=2)
+        still = json.loads(command("health"))
+        assert still["ok"] is True and still["state"] == "running" and still["stale"] is False, still
+        assert still["locked"] is True, still
+        print("A second watch is refused while the first holds the lock.", flush=True)
         run(["stop", "--timeout", "5", "monitor"])
         container = run(["ps", "--all", "--quiet", "monitor"]).strip()
         inspected = subprocess.run(["docker", "inspect", container], text=True, capture_output=True,
@@ -128,7 +140,7 @@ def main():
         window = f"/uptime?target=service&hours=1&until={quote(until, safe='')}"
         assert json.loads(run(["exec", "-T", "fixture", "python", "-c", fetch, api + window])) == [availability]
         page = run(["exec", "-T", "fixture", "python", "-c", fetch, f"http://{project}-api:8080/"])
-        assert "<title>Uptime Monitor</title>" in page and "/api/summary" in page, page[:200]
+        assert "<title>Uptime Monitor</title>" in page and "/api/summary" in page and "/api/watcher" in page, page[:200]
         assert len(json.loads(command("history", "--limit", "100"))) == 7
         print("Read-only API and dashboard passed.", flush=True)
 
@@ -178,6 +190,122 @@ def main():
         routes = {target["name"]: target["alert_webhook"] for target in served}
         assert (routes["team"], routes["quiet"], routes["service"]) == ("webhook", "none", "default"), routes
         print("Per-target alert routing passed.", flush=True)
+
+        # A webhook that refuses alerts shows as failing with its queue, beside the ones that work.
+        command("add", "broken", "http://fixture:8000/gone", "--timeout", "2",
+                "--alert-webhook", "http://fixture:8000/broken-webhook")
+        command("watch", "--interval", "1", "--count", "2", expected=1)
+        health = {row["route"]: row for row in json.loads(command("webhooks"))}
+        broken = health["http://fixture:8000/broken-webhook"]
+        assert (broken["state"], broken["pending"], broken["targets"]) == ("failing", 1, ["broken"]), broken
+        assert (broken["last_error"], broken["consecutive_failures"], broken["last_success_at"]) == (
+            "http_404", 1, None), broken
+        team = health["http://fixture:8000/team-webhook"]
+        assert (team["state"], team["pending"], team["consecutive_failures"]) == ("ok", 0, 0), team
+        assert health["default"]["state"] == "ok" and health["default"]["pending"] == 0, health["default"]
+        served = run(["exec", "-T", "fixture", "python", "-c", fetch, api + "/webhooks"])
+        assert "broken-webhook" not in served and "team-webhook" not in served, served
+        assert [(row["route"], row["host"], row["state"]) for row in json.loads(served)] == [
+            ("default", None, "ok"), ("webhook", "fixture", "failing"), ("webhook", "fixture", "ok")], served
+        print("Webhook health report passed.", flush=True)
+
+        # With --max-backoff the starting watcher tries the failing webhook once, then leaves it for
+        # two intervals (4 seconds), so neither of the two rounds inside that wait tries it again.
+        command("watch", "--interval", "2", "--count", "2", "--max-backoff", "60", expected=1)
+        broken, = [row for row in json.loads(command("webhooks"))
+                   if row["route"] == "http://fixture:8000/broken-webhook"]
+        assert (broken["consecutive_failures"], broken["pending"]) == (2, 1), broken
+        waited = (datetime.fromisoformat(broken["retry_at"]) - datetime.fromisoformat(broken["last_failure_at"]))
+        assert waited.total_seconds() == 4, broken
+        command("watch", "--interval", "1", "--count", "1", expected=1)
+        broken, = [row for row in json.loads(command("webhooks"))
+                   if row["route"] == "http://fixture:8000/broken-webhook"]
+        assert (broken["consecutive_failures"], broken["retry_at"]) == (4, None), broken
+        print("Webhook backoff passed.", flush=True)
+
+        # One failed check opens an incident for a target that asked for that, and not for one that
+        # left the default of 2. The report, the pending alert, and the API all show that reading.
+        # Clearing the override removes the incident from the report and from the alerts still queued.
+        command("add", "touchy", "http://fixture:8000/touchy", "--timeout", "2", "--failures", "1")
+        command("add", "steady", "http://fixture:8000/steady", "--timeout", "2")
+        command("run", "touchy", expected=1)
+        command("run", "steady", expected=1)
+        touchy, = json.loads(command("incidents", "--url", "http://fixture:8000/touchy"))
+        assert (touchy["state"], touchy["failures"], touchy["recoveries"], touchy["failed_checks"]) == (
+            "open", 1, 2, 1), touchy
+        assert json.loads(command("incidents", "--url", "http://fixture:8000/steady")) == []
+        waiting = [row for row in json.loads(command("alerts", "--pending")) if row["url"] == touchy["url"]]
+        assert len(waiting) == 1 and waiting[0]["incident"] == touchy, waiting
+        assert all(row["url"] != "http://fixture:8000/steady" for row in json.loads(command("alerts", "--pending")))
+        served = json.loads(run(["exec", "-T", "fixture", "python", "-c", fetch, api + "/targets"]))
+        by_name = {row["name"]: (row["failures"], row["recoveries"]) for row in served}
+        assert (by_name["touchy"], by_name["steady"]) == ((1, None), (None, None)), by_name
+        command("update", "touchy", "--no-failures")
+        assert json.loads(command("incidents", "--url", "http://fixture:8000/touchy")) == []
+        assert all(row["url"] != touchy["url"] for row in json.loads(command("alerts", "--pending")))
+        listed = {row["name"]: row["failures"] for row in json.loads(command("targets"))}
+        assert listed["touchy"] is None, listed
+        print("Per-target incident thresholds passed.", flush=True)
+
+        # A paused target is left out of watch and run-all, and run still checks it.
+        # Unpausing puts it back in the next round. The check made while it was paused stays.
+        hold = "http://fixture:8000/hold"
+        added = json.loads(command("add", "hold", hold, "--timeout", "2", "--paused"))
+        assert added["paused"] is True and added["timeout"] == 2, added
+        command("watch", "--interval", "1", "--count", "1", expected=1)
+        command("run-all", expected=1)
+        assert json.loads(command("history", "--url", hold, "--limit", "100")) == []
+        checked = json.loads(command("run", "hold", expected=1))
+        assert (checked["state"], checked["url"], checked["error"]) == ("down", hold, "http_404"), checked
+        history = json.loads(command("history", "--url", hold, "--limit", "100"))
+        assert [row["id"] for row in history] == [checked["id"]], history
+        command("update", "hold", "--unpause")
+        command("watch", "--interval", "1", "--count", "1", expected=1)
+        history = json.loads(command("history", "--url", hold, "--limit", "100"))
+        assert len(history) == 2 and history[-1]["id"] == checked["id"], history
+        listed = {row["name"]: row["paused"] for row in json.loads(command("targets"))}
+        assert listed["hold"] is False, listed
+        command("update", "hold", "--pause")
+        served = json.loads(run(["exec", "-T", "fixture", "python", "-c", fetch, api + "/targets"]))
+        hold_row = next(row for row in served if row["name"] == "hold")
+        assert hold_row["paused"] is True and hold_row["url"] == hold and hold_row["timeout"] == 2, hold_row
+        assert [row["id"] for row in json.loads(command("history", "--url", hold, "--limit", "100"))] == [
+            row["id"] for row in history], hold_row
+        print("Pausing a target passed.", flush=True)
+
+        # That watch was one round and then stopped. The report and the API both say so.
+        heartbeat = json.loads(command("watcher"))
+        assert (heartbeat["state"], heartbeat["phase"], heartbeat["rounds"], heartbeat["interval"]) == (
+            "stopped", "stopped", 1, 1), heartbeat
+        assert heartbeat["late"] is False and heartbeat["stale"] is False and heartbeat["due_at"] is None, heartbeat
+        assert heartbeat["quiet_seconds"] >= 0, heartbeat
+        served = json.loads(run(["exec", "-T", "fixture", "python", "-c", fetch, api + "/watcher"]))
+        assert {key: served[key] for key in served if key != "quiet_seconds"} == {
+            key: heartbeat[key] for key in heartbeat if key != "quiet_seconds"}, (served, heartbeat)
+        assert served["quiet_seconds"] >= heartbeat["quiet_seconds"], served
+        print("Watcher heartbeat passed.", flush=True)
+
+        # That watcher has stopped, so the probe fails on the command and on the API.
+        stopped_health = json.loads(command("health", expected=1))
+        assert (stopped_health["ok"], stopped_health["state"], stopped_health["stale"],
+                stopped_health["locked"]) == (False, "stopped", False, False), stopped_health
+        assert stopped_health["quiet_seconds"] >= 0, stopped_health
+        health_py = (
+            "import sys, urllib.error, urllib.request\n"
+            "try:\n"
+            "    response = urllib.request.urlopen(sys.argv[1], timeout=2)\n"
+            "except urllib.error.HTTPError as error:\n"
+            "    # The name bound by `except` is cleared when the clause ends.\n"
+            "    response = error\n"
+            "print(response.status)\n"
+            "print(response.read().decode())\n"
+        )
+        reported = run(["exec", "-T", "fixture", "python", "-c", health_py, api + "/health"]).splitlines()
+        assert reported[0] == "503", reported
+        body = json.loads("".join(reported[1:]))
+        assert (body["ok"], body["state"], body["stale"], body["locked"]) == (
+            False, "stopped", False, False), body
+        print("Watcher health when stopped passed.", flush=True)
     finally:
         subprocess.run(["docker", "rm", "--force", f"{project}-api"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)

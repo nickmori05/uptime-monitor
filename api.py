@@ -11,6 +11,7 @@ import sqlite3
 import sys
 from urllib.parse import parse_qs, urlsplit
 
+import alerts
 from incidents import list_incidents
 import routing
 from uptime import uptime_report
@@ -37,7 +38,7 @@ class Query:
     def text(self, name: str) -> str | None:
         return self.values.get(name)
 
-    def integer(self, name: str, default: int) -> int:
+    def integer(self, name: str, default: int | None) -> int | None:
         value = self.values.get(name)
         if value is None:
             return default
@@ -74,7 +75,7 @@ def routes(store) -> dict:
         return uptime_report(
             connection, url=store.validate_url(url) if url is not None else None,
             hours=query.integer("hours", 24), until=query.text("until"), max_gap=query.integer("max_gap", 300),
-            failures=query.integer("failures", 2), recoveries=query.integer("recoveries", 2),
+            failures=query.integer("failures", None), recoveries=query.integer("recoveries", None),
             objective=query.number("objective"), status=query.text("status"),
         )
 
@@ -83,7 +84,7 @@ def routes(store) -> dict:
         return list_incidents(
             connection, url=store.validate_url(url) if url is not None else None,
             state=query.text("state"), limit=query.integer("limit", 20),
-            failures=query.integer("failures", 2), recoveries=query.integer("recoveries", 2),
+            failures=query.integer("failures", None), recoveries=query.integer("recoveries", None),
         )
 
     return {
@@ -95,13 +96,18 @@ def routes(store) -> dict:
         "/api/incidents": (("url", "state", "limit", "failures", "recoveries"), incidents),
         "/api/uptime": (("url", "target", "hours", "until", "max_gap", "failures", "recoveries", "objective",
                          "status"), availability),
+        "/api/webhooks": ((), lambda connection, query: [routing.public_webhook(row)
+                                                         for row in alerts.webhook_health(connection)]),
+        "/api/watcher": ((), lambda connection, query: store.watcher_status(connection)),
+        "/api/health": ((), lambda connection, query: store.watcher_health(connection)),
     }
 
 
 def read_only(database: Path) -> sqlite3.Connection:
     # Opening read-only guarantees a request can never change saved history.
+    # The timeout waits out a checkpoint's brief lock instead of failing the request.
     """Open the database so that no request can change it."""
-    connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)
+    connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
     connection.row_factory = sqlite3.Row
     return connection
 
@@ -150,7 +156,10 @@ def make_server(database: Path, host: str, port: int, store) -> ThreadingHTTPSer
             except sqlite3.Error as error:
                 print(f"Storage error: {error}", file=sys.stderr)
                 return self.reply(500, {"error": "The database could not be read."})
-            self.reply(200, body)
+            # `/api/health` is a probe: 200 while the watcher is beating and its lock is held,
+            # 503 when it is not. A lock this machine cannot see leaves the decision to the beat.
+            status = 503 if parts.path == "/api/health" and not body["ok"] else 200
+            self.reply(status, body)
 
         def refuse(self):
             self.reply(405, {"error": "The API is read-only; use GET."}, {"Allow": "GET"})
