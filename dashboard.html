@@ -25,22 +25,32 @@ td.url { overflow-wrap: anywhere; min-width: 14em; }
 <body>
 <h1>Uptime Monitor</h1>
 <p id="status">Loading saved results…</p>
+<p id="watcher"></p>
 <p id="error" role="alert"></p>
 
 <h2>Endpoints</h2>
 <div class="wide"><table>
-<thead><tr><th>Targets</th><th>URL</th><th>Latest</th><th>Last checked</th><th>Up / sampled</th><th>Avg latency</th></tr></thead>
+<thead><tr><th>Targets</th><th>Threshold</th><th>URL</th><th>Latest</th><th>Last checked</th><th>Up / sampled</th><th>Avg latency</th></tr></thead>
 <tbody id="endpoints"></tbody>
 </table></div>
 
 <h2>Open incidents</h2>
 <div class="wide"><table>
-<thead><tr><th>URL</th><th>Opened</th><th>Failed checks</th><th>Last checked</th></tr></thead>
+<thead><tr><th>URL</th><th>Opened</th><th>Failed checks</th><th>Threshold</th><th>Last checked</th></tr></thead>
 <tbody id="incidents"></tbody>
 </table></div>
 
+<h2>Alert webhooks</h2>
+<div class="wide"><table>
+<thead><tr><th>Webhook</th><th>Targets</th><th>State</th><th>Queued</th><th>Last success</th><th>Last failure</th></tr></thead>
+<tbody id="webhooks"></tbody>
+</table></div>
+
 <p class="note">Saved observations from the last 100 checks per URL, refreshed every 30 seconds.
-They describe past checks, not whether an endpoint is up right now.</p>
+Open incidents use each target's saved thresholds, the same ones alerts use.
+The watcher line reads the heartbeat from the last watch run: checking, waiting, late, stale, stopped, or not holding its lock, and the pid when one was recorded.
+A target marked (paused) is kept, with its settings and history, and is not checked until unpaused.
+Observations describe past checks, not whether an endpoint is up right now.</p>
 
 <script>
 "use strict";
@@ -76,24 +86,83 @@ async function load(path) {
   return body;
 }
 
+function roundsText(count) {
+  if (count === 0) return "before finishing a round";
+  if (count === 1) return "after 1 round";
+  return `after ${count} rounds`;
+}
+
+function ago(seconds) {
+  return seconds === 1 ? "1 second" : `${seconds} seconds`;
+}
+
+function pidText(watcher) {
+  return watcher.pid ? ` Pid ${watcher.pid}.` : "";
+}
+
+function describeWatcher(watcher) {
+  if (watcher.state === "absent") return ["No watcher has run.", ""];
+  const beat = when(watcher.beat_at);
+  const pid = pidText(watcher);
+  if (watcher.state === "stopped") {
+    return [`Watcher stopped ${roundsText(watcher.rounds)}. Last beat ${beat}.${pid}`, ""];
+  }
+  if (watcher.locked === false) {
+    return [`Watcher is not holding the lock. Last beat ${ago(watcher.quiet_seconds)} ago.${pid}`, "down"];
+  }
+  if (watcher.stale) {
+    const overdue = watcher.late ? ` The next round was due ${when(watcher.due_at)}.` : "";
+    return [`Watcher is stale. Last beat ${ago(watcher.quiet_seconds)} ago.${overdue}${pid}`, "down"];
+  }
+  if (watcher.late) return [`Watcher is late. The next round was due ${when(watcher.due_at)}.${pid}`, "down"];
+  if (watcher.phase === "waiting") {
+    return [`Watcher is waiting ${roundsText(watcher.rounds)}. Next round by ${when(watcher.due_at)}.${pid}`, "up"];
+  }
+  const progress = watcher.rounds === 0 ? "its first round" : roundsText(watcher.rounds);
+  return [`Watcher is checking ${progress}. Last beat ${ago(watcher.quiet_seconds)} ago.${pid}`, "up"];
+}
+
 function latest(summary) {
   if (!summary) return ["not checked yet"];
   const detail = summary.latest_error || summary.latest_status_code;
   return [`${summary.latest_state}${detail ? ` (${detail})` : ""}`, summary.latest_state];
 }
 
+function targetLabel(target) {
+  return target.paused ? `${target.name} (paused)` : target.name;
+}
+
+function thresholdText(target) {
+  if (target.failures == null && target.recoveries == null) return "default";
+  const down = target.failures == null ? 2 : target.failures;
+  const up = target.recoveries == null ? 2 : target.recoveries;
+  return `${down} down, ${up} up`;
+}
+
+function thresholdLabel(group) {
+  if (!group.length) return "—";
+  if (group.every((target) => target.failures == null && target.recoveries == null)) return "default";
+  return group.map((target) => `${target.name}: ${thresholdText(target)}`).join(", ");
+}
+
 async function refresh() {
   try {
-    const [targets, summaries, incidents] = await Promise.all(
-      ["/api/targets", "/api/summary", "/api/incidents?state=open&limit=100"].map(load));
-    const byUrl = new Map(summaries.map((summary) => [summary.url, { summary, names: [] }]));
+    const [targets, summaries, incidents, webhooks, watcher] = await Promise.all(
+      ["/api/targets", "/api/summary", "/api/incidents?state=open&limit=100", "/api/webhooks",
+       "/api/watcher"].map(load));
+    const [watcherText, watcherClass] = describeWatcher(watcher);
+    const watcherLine = document.getElementById("watcher");
+    watcherLine.textContent = watcherText;
+    watcherLine.className = watcherClass;
+    const byUrl = new Map(summaries.map((summary) => [summary.url, { summary, targets: [] }]));
     for (const target of targets) {
-      if (!byUrl.has(target.url)) byUrl.set(target.url, { summary: null, names: [] });
-      byUrl.get(target.url).names.push(target.name);
+      if (!byUrl.has(target.url)) byUrl.set(target.url, { summary: null, targets: [] });
+      byUrl.get(target.url).targets.push(target);
     }
     const endpoints = [...byUrl].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    fill("endpoints", endpoints, ([url, { summary, names }]) => [
-      [names.join(", ") || "—"],
+    fill("endpoints", endpoints, ([url, { summary, targets: group }]) => [
+      [group.map(targetLabel).join(", ") || "—"],
+      [thresholdLabel(group)],
       [url, "url"],
       latest(summary),
       [when(summary?.latest_checked_at), "", summary?.latest_checked_at],
@@ -104,8 +173,19 @@ async function refresh() {
       [incident.url, "url"],
       [when(incident.opened_at), "", incident.opened_at],
       [String(incident.failed_checks)],
+      [`${incident.failures} down, ${incident.recoveries} up`],
       [when(incident.last_checked_at), "", incident.last_checked_at],
     ], "No open incidents.");
+    fill("webhooks", webhooks, (webhook) => [
+      [webhook.host || "watcher's --alert-webhook"],
+      [webhook.targets.join(", ") || "—"],
+      [webhook.state, webhook.state === "failing" ? "down" : webhook.state === "ok" ? "up" : ""],
+      [webhook.pending ? `${webhook.pending} since ${when(webhook.oldest_pending_at)}` : "0"],
+      [when(webhook.last_success_at), "", webhook.last_success_at],
+      [webhook.last_failure_at ? `${when(webhook.last_failure_at)} (${webhook.last_error})` : "—", "",
+       webhook.consecutive_failures ? `${webhook.consecutive_failures} in a row` +
+         (webhook.retry_at ? `, next try after ${when(webhook.retry_at)}` : "") : ""],
+    ], "No alert webhooks yet.");
     document.getElementById("status").textContent = `Updated ${new Date().toLocaleTimeString()}.`;
     document.getElementById("error").textContent = "";
   } catch (error) {

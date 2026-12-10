@@ -2,8 +2,10 @@
 !Dockerfile
 !monitor.py
 !incidents.py
+!uptime.py
 !api.py
 !alerts.py
 !retention.py
 !routing.py
+!webhooks.py
 !dashboard.html
