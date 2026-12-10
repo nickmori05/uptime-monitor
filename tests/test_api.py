@@ -98,7 +98,7 @@ class ApiTests(unittest.TestCase):
                 self.assertEqual((rows[0]["window_seconds"], rows[0]["incidents"]), (7200.0, 1))
 
     def test_empty_database_returns_empty_lists(self):
-        for path in ("/api/targets", "/api/history", "/api/summary", "/api/incidents", "/api/uptime"):
+        for path in ("/api/targets", "/api/history", "/api/summary", "/api/incidents", "/api/webhooks", "/api/uptime"):
             with self.subTest(path=path):
                 self.assertEqual(self.get(path)[:2], (200, []))
 
@@ -143,8 +143,10 @@ class ApiTests(unittest.TestCase):
         self.save("down")
         before = self.database.read_bytes()
         with patch("monitor.probe") as probe, patch("monitor.save") as save:
-            for path in ("/api/targets", "/api/history", "/api/summary", "/api/incidents", "/api/uptime"):
+            for path in ("/api/targets", "/api/history", "/api/summary", "/api/incidents", "/api/webhooks",
+                         "/api/watcher", "/api/uptime"):
                 self.assertEqual(self.get(path)[0], 200)
+            self.assertEqual(self.get("/api/health")[0], 503)
         probe.assert_not_called()
         save.assert_not_called()
         self.assertEqual(self.database.read_bytes(), before)
@@ -201,7 +203,8 @@ class ServeCommandTests(unittest.TestCase):
                     with urlopen(address + "/api/targets", timeout=5) as response:
                         targets = json.loads(response.read())
                     self.assertEqual(targets, [{"name": "home", "url": "https://example.com",
-                                                "timeout": 3, "deadline": None, "alert_webhook": "default"}])
+                                                "timeout": 3, "deadline": None, "alert_webhook": "default",
+                                                "failures": None, "recoveries": None, "paused": False}])
                     with urlopen(address + "/", timeout=5) as response:
                         self.assertIn(b"<title>Uptime Monitor</title>", response.read())
                     process.send_signal(stop_signal)

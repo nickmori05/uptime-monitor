@@ -65,11 +65,12 @@ def unobserved(times: list[datetime], start: datetime, end: datetime,
 
 
 def uptime_report(connection: sqlite3.Connection, *, url: str | None = None, hours: int = 24,
-                  until: str | None = None, max_gap: int = 300, failures: int = 2,
-                  recoveries: int = 2) -> list[dict]:
+                  until: str | None = None, max_gap: int = 300, failures: int | None = None,
+                  recoveries: int | None = None) -> list[dict]:
     """Report the shortest and longest each URL could have been down in a window, and the uptime that leaves.
 
-    Only incidents count as downtime, using the same thresholds as `incidents`.
+    Only incidents count as downtime, using the same thresholds as `incidents`:
+    each target's saved counts unless `failures` or `recoveries` is given.
     The shortest is the time inside the window between each incident's first
     and last failed check. The longest adds the time from the last success
     before each incident to the start of its recovery, and every stretch with
