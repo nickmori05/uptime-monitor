@@ -11,8 +11,10 @@ import sqlite3
 import sys
 from urllib.parse import parse_qs, urlsplit
 
+import alerts
 from incidents import list_incidents
 import routing
+from uptime import uptime_report
 
 DASHBOARD = Path(__file__).resolve().with_name("dashboard.html")
 
@@ -44,25 +46,45 @@ class Query:
             raise ValueError(f"{name} must be a whole number.")
         return int(value)
 
+    def number(self, name: str) -> float | None:
+        value = self.values.get(name)
+        if value is None:
+            return None
+        if not re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,6})?", value):
+            raise ValueError(f"{name} must be a decimal number.")
+        return float(value)
+
 
 def routes(store) -> dict:
     # `store` is the monitor module, passed in so this file doesn't import it back.
     """Map each API path to its allowed parameters and handler."""
-    def summary(connection, query):
+    def chosen_url(connection, query):
         url, target = query.text("url"), query.text("target")
         if url is not None and target is not None:
             raise ValueError("Choose either url or target, not both.")
         if target is not None:
-            url = store.get_target(connection, target)["url"]
-        return store.summarize(connection, query.integer("last", 100), url, state=query.text("state"),
-                               slow_ms=query.integer("slow_ms", None))
+            return store.get_target(connection, target)["url"]
+        return url
+
+    def summary(connection, query):
+        return store.summarize(connection, query.integer("last", 100), chosen_url(connection, query),
+                               state=query.text("state"), slow_ms=query.integer("slow_ms", None))
+
+    def availability(connection, query):
+        url = chosen_url(connection, query)
+        return uptime_report(
+            connection, url=store.validate_url(url) if url is not None else None,
+            hours=query.integer("hours", 24), until=query.text("until"), max_gap=query.integer("max_gap", 300),
+            failures=query.integer("failures", None), recoveries=query.integer("recoveries", None),
+            objective=query.number("objective"), status=query.text("status"),
+        )
 
     def incidents(connection, query):
         url = query.text("url")
         return list_incidents(
             connection, url=store.validate_url(url) if url is not None else None,
             state=query.text("state"), limit=query.integer("limit", 20),
-            failures=query.integer("failures", 2), recoveries=query.integer("recoveries", 2),
+            failures=query.integer("failures", None), recoveries=query.integer("recoveries", None),
         )
 
     return {
@@ -72,13 +94,20 @@ def routes(store) -> dict:
             connection, query.integer("limit", 20), query.text("url"))),
         "/api/summary": (("url", "target", "last", "state", "slow_ms"), summary),
         "/api/incidents": (("url", "state", "limit", "failures", "recoveries"), incidents),
+        "/api/uptime": (("url", "target", "hours", "until", "max_gap", "failures", "recoveries", "objective",
+                         "status"), availability),
+        "/api/webhooks": ((), lambda connection, query: [routing.public_webhook(row)
+                                                         for row in alerts.webhook_health(connection)]),
+        "/api/watcher": ((), lambda connection, query: store.watcher_status(connection)),
+        "/api/health": ((), lambda connection, query: store.watcher_health(connection)),
     }
 
 
 def read_only(database: Path) -> sqlite3.Connection:
     # Opening read-only guarantees a request can never change saved history.
+    # The timeout waits out a checkpoint's brief lock instead of failing the request.
     """Open the database so that no request can change it."""
-    connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)
+    connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
     connection.row_factory = sqlite3.Row
     return connection
 
@@ -127,7 +156,10 @@ def make_server(database: Path, host: str, port: int, store) -> ThreadingHTTPSer
             except sqlite3.Error as error:
                 print(f"Storage error: {error}", file=sys.stderr)
                 return self.reply(500, {"error": "The database could not be read."})
-            self.reply(200, body)
+            # `/api/health` is a probe: 200 while the watcher is beating and its lock is held,
+            # 503 when it is not. A lock this machine cannot see leaves the decision to the beat.
+            status = 503 if parts.path == "/api/health" and not body["ok"] else 200
+            self.reply(status, body)
 
         def refuse(self):
             self.reply(405, {"error": "The API is read-only; use GET."}, {"Allow": "GET"})
