@@ -36,6 +36,7 @@ ALERT_WEBHOOK_COLUMN = ("TEXT NOT NULL DEFAULT 'default' CHECK(alert_webhook IN 
 FAILURES_COLUMN = "INTEGER CHECK(failures IS NULL OR (failures >= 1 AND failures <= 100))"
 RECOVERIES_COLUMN = "INTEGER CHECK(recoveries IS NULL OR (recoveries >= 1 AND recoveries <= 100))"
 PAUSED_COLUMN = "INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0, 1))"
+OBJECTIVE_COLUMN = "REAL CHECK(objective IS NULL OR (objective > 0 AND objective < 100))"
 # A running watcher rewrites its beat this often. A silence this long means it has stopped writing.
 PULSE_EVERY = 5.0
 STALE_AFTER = 15
@@ -96,6 +97,15 @@ def validate_deadline(deadline: float | None) -> float | None:
     if isinstance(deadline, bool) or not math.isfinite(deadline) or not 0 < deadline <= 60:
         raise ValueError("Deadline must be greater than 0 and at most 60 seconds.")
     return deadline
+
+
+def validate_objective(objective: float | None) -> float | None:
+    """Return an uptime objective (or None) if it is a percentage above 0 and below 100, else raise ValueError."""
+    if objective is None:
+        return None
+    if isinstance(objective, bool) or not math.isfinite(objective) or not 0 < objective < 100:
+        raise ValueError("Objective must be a percentage greater than 0 and less than 100.")
+    return objective
 
 
 def validate_alert_webhook(value: str) -> str:
@@ -224,7 +234,8 @@ def connect(database: Path) -> sqlite3.Connection:
             alert_webhook {ALERT_WEBHOOK_COLUMN},
             failures {FAILURES_COLUMN},
             recoveries {RECOVERIES_COLUMN},
-            paused {PAUSED_COLUMN}
+            paused {PAUSED_COLUMN},
+            objective {OBJECTIVE_COLUMN}
         )"""
     )
     # Databases created before targets had a saved deadline gain the column empty.
@@ -243,6 +254,9 @@ def connect(database: Path) -> sqlite3.Connection:
     # Targets saved before they could be paused stay active, so a watcher still checks them.
     if "paused" not in columns:
         connection.execute(f"ALTER TABLE targets ADD COLUMN paused {PAUSED_COLUMN}")
+    # Targets saved before uptime objectives have none.
+    if "objective" not in columns:
+        connection.execute(f"ALTER TABLE targets ADD COLUMN objective {OBJECTIVE_COLUMN}")
     connection.execute("CREATE INDEX IF NOT EXISTS checks_url_id ON checks(url, id)")
     # One row per incident event, so an alert is never sent twice for the same change.
     connection.execute(
@@ -387,7 +401,8 @@ def _require_agreement(connection: sqlite3.Connection, name: str, url: str,
 
 def add_target(connection: sqlite3.Connection, name: str, url: str, timeout: float = 5.0,
                deadline: float | None = None, alert_webhook: str = routing.DEFAULT,
-               failures: int | None = None, recoveries: int | None = None, paused: bool = False) -> dict:
+               failures: int | None = None, recoveries: int | None = None, paused: bool = False,
+               objective: float | None = None) -> dict:
     """Save a new named target without checking it. A paused target is skipped by `watch` and `run-all`."""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name):
         raise ValueError("Name must be 1–64 letters, digits, hyphens, or underscores, starting with a letter or digit.")
@@ -400,17 +415,19 @@ def add_target(connection: sqlite3.Connection, name: str, url: str, timeout: flo
     if recoveries is not None:
         recoveries = validate_count("Recoveries", recoveries)
     paused = validate_paused(paused)
+    objective = validate_objective(objective)
     try:
         with connection:
             _require_agreement(connection, name, url, failures, recoveries)
             connection.execute(
-                """INSERT INTO targets (name, url, timeout, deadline, alert_webhook, failures, recoveries, paused)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (name, url, timeout, deadline, alert_webhook, failures, recoveries, int(paused)))
+                """INSERT INTO targets (name, url, timeout, deadline, alert_webhook, failures, recoveries, paused,
+                                        objective)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (name, url, timeout, deadline, alert_webhook, failures, recoveries, int(paused), objective))
     except sqlite3.IntegrityError as error:
         raise ValueError(f"A target named '{name}' already exists.") from error
     return {"name": name, "url": url, "timeout": timeout, "deadline": deadline, "alert_webhook": alert_webhook,
-            "failures": failures, "recoveries": recoveries, "paused": paused}
+            "failures": failures, "recoveries": recoveries, "paused": paused, "objective": objective}
 
 
 def get_target(connection: sqlite3.Connection, name: str) -> dict:
@@ -432,8 +449,9 @@ def update_target(connection: sqlite3.Connection, name: str, *,
                   alert_webhook: str | None = None,
                   failures: int | None = None, clear_failures: bool = False,
                   recoveries: int | None = None, clear_recoveries: bool = False,
-                  paused: bool | None = None) -> dict:
-    """Change a saved target's URL, timeout, deadline, alert webhook, incident thresholds, or pause flag.
+                  paused: bool | None = None, objective: float | None = None,
+                  clear_objective: bool = False) -> dict:
+    """Change a saved target's URL, timeout, deadline, alert webhook, incident thresholds, pause flag, or objective.
 
     Settings that aren't given are kept. Clearing a threshold puts that count back
     at the default. Pausing leaves the target's settings and history in place.
@@ -444,11 +462,13 @@ def update_target(connection: sqlite3.Connection, name: str, *,
         raise ValueError("Choose either a new failure threshold or clearing it, not both.")
     if recoveries is not None and clear_recoveries:
         raise ValueError("Choose either a new recovery threshold or clearing it, not both.")
+    if objective is not None and clear_objective:
+        raise ValueError("Choose either a new objective or clearing it, not both.")
     if (url is None and timeout is None and deadline is None and not clear_deadline and alert_webhook is None
             and failures is None and not clear_failures and recoveries is None and not clear_recoveries
-            and paused is None):
+            and paused is None and objective is None and not clear_objective):
         raise ValueError(
-            "Provide a URL, timeout, deadline, alert webhook, incident threshold, or pause state to update.")
+            "Provide a URL, timeout, deadline, alert webhook, incident threshold, pause state, or objective to update.")
     if alert_webhook is not None:
         alert_webhook = validate_alert_webhook(alert_webhook)
     if url is not None:
@@ -462,6 +482,7 @@ def update_target(connection: sqlite3.Connection, name: str, *,
         recoveries = validate_count("Recoveries", recoveries)
     if paused is not None:
         paused = validate_paused(paused)
+    objective = validate_objective(objective)
     with connection:
         current = get_target(connection, name)
         new_url = current["url"] if url is None else url
@@ -474,11 +495,12 @@ def update_target(connection: sqlite3.Connection, name: str, *,
                alert_webhook = COALESCE(?, alert_webhook),
                failures = CASE WHEN ? THEN NULL ELSE COALESCE(?, failures) END,
                recoveries = CASE WHEN ? THEN NULL ELSE COALESCE(?, recoveries) END,
-               paused = COALESCE(?, paused)
+               paused = COALESCE(?, paused),
+               objective = CASE WHEN ? THEN NULL ELSE COALESCE(?, objective) END
                WHERE name = ?""",
             (url, timeout, clear_deadline, deadline, alert_webhook,
              clear_failures, failures, clear_recoveries, recoveries,
-             None if paused is None else int(paused), name),
+             None if paused is None else int(paused), clear_objective, objective, name),
         )
         if cursor.rowcount == 0:
             raise ValueError(f"Target '{name}' does not exist.")
@@ -925,8 +947,10 @@ def parser() -> argparse.ArgumentParser:
                      help="Consecutive successes before this target's incidents resolve (default: 2)")
     add.add_argument("--paused", action="store_true",
                      help="Save the target paused, so watch and run-all skip it")
+    add.add_argument("--objective", type=float, metavar="PERCENT", help="Uptime objective, such as 99.9")
     update = commands.add_parser(
-        "update", help="Change a saved target's URL, timeout, deadline, alert webhook, thresholds, or pause state")
+        "update", help="Change a saved target's URL, timeout, deadline, alert webhook, thresholds, pause state, "
+                       "or objective")
     update.add_argument("name")
     update.add_argument("--url", help="Save a new URL")
     update.add_argument("--timeout", type=float, help="Save a new socket timeout")
@@ -947,6 +971,9 @@ def parser() -> argparse.ArgumentParser:
                               help="Skip this target in watch and run-all until it is unpaused")
     update_pause.add_argument("--unpause", action="store_true",
                               help="Check this target in watch and run-all again")
+    update_objective = update.add_mutually_exclusive_group()
+    update_objective.add_argument("--objective", type=float, metavar="PERCENT", help="Save a new uptime objective")
+    update_objective.add_argument("--no-objective", action="store_true", help="Clear the saved objective")
     commands.add_parser("targets", help="List saved targets")
     remove = commands.add_parser("remove", help="Remove a saved target without deleting its history")
     remove.add_argument("name")
@@ -998,6 +1025,10 @@ def parser() -> argparse.ArgumentParser:
                               "ignoring saved thresholds")
     availability.add_argument("--recoveries", type=int, help="Reinterpret every URL with this many consecutive "
                               "successes, ignoring saved thresholds")
+    availability.add_argument("--objective", type=float, metavar="PERCENT",
+                              help="Judge every URL against this objective instead of its targets' saved ones")
+    availability.add_argument("--status", choices=uptime.STATUSES,
+                              help="Only report URLs whose objective has this status")
     serve = commands.add_parser("serve", help="Serve a dashboard and read-only JSON API for saved results")
     serve.add_argument("--host", default="127.0.0.1", help="Address to listen on (default: 127.0.0.1)")
     serve.add_argument("--port", type=int, default=8080, help="Port to listen on, 0 for any free port (default: 8080)")
@@ -1066,10 +1097,12 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.command == "uptime":
                 url = get_target(connection, args.target)["url"] if args.target is not None else args.url
-                print(json.dumps(uptime.uptime_report(
+                report = uptime.uptime_report(
                     connection, url=url, hours=args.hours, until=args.until, max_gap=args.max_gap,
-                    failures=args.failures, recoveries=args.recoveries), indent=2))
-                return 0
+                    failures=args.failures, recoveries=args.recoveries, objective=args.objective,
+                    status=args.status)
+                print(json.dumps(report, indent=2))
+                return 1 if any(row["objective_status"] == "missed" for row in report) else 0
             if args.command == "history":
                 print(json.dumps(history(connection, args.limit, args.url), indent=2))
                 return 0
@@ -1079,7 +1112,8 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.command == "add":
                 target = add_target(connection, args.name, args.url, args.timeout, args.deadline,
-                                    args.alert_webhook, args.failures, args.recoveries, args.paused)
+                                    args.alert_webhook, args.failures, args.recoveries, args.paused,
+                                    args.objective)
                 print(json.dumps(target, indent=2))
                 return 0
             if args.command == "targets":
@@ -1097,7 +1131,8 @@ def main(argv: list[str] | None = None) -> int:
                                        alert_webhook=args.alert_webhook,
                                        failures=args.failures, clear_failures=args.no_failures,
                                        recoveries=args.recoveries, clear_recoveries=args.no_recoveries,
-                                       paused=paused)
+                                       paused=paused, objective=args.objective,
+                                       clear_objective=args.no_objective)
                 print(json.dumps(target, indent=2))
                 return 0
             if args.command == "remove":
