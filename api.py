@@ -68,7 +68,7 @@ def routes(store) -> dict:
 
     def summary(connection, query):
         return store.summarize(connection, query.integer("last", 100), chosen_url(connection, query),
-                               state=query.text("state"))
+                               state=query.text("state"), slow_ms=query.integer("slow_ms", None))
 
     def availability(connection, query):
         url = chosen_url(connection, query)
@@ -92,7 +92,7 @@ def routes(store) -> dict:
                                                          for target in store.list_targets(connection)]),
         "/api/history": (("limit", "url"), lambda connection, query: store.history(
             connection, query.integer("limit", 20), query.text("url"))),
-        "/api/summary": (("url", "target", "last", "state"), summary),
+        "/api/summary": (("url", "target", "last", "state", "slow_ms"), summary),
         "/api/incidents": (("url", "state", "limit", "failures", "recoveries"), incidents),
         "/api/uptime": (("url", "target", "hours", "until", "max_gap", "failures", "recoveries", "objective",
                          "status"), availability),
