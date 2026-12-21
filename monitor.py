@@ -17,6 +17,7 @@ import re
 import signal
 import sqlite3
 import sys
+import tempfile
 import threading
 from time import perf_counter, sleep
 from urllib.error import HTTPError, URLError
@@ -329,6 +330,74 @@ def connect(database: Path) -> sqlite3.Connection:
         connection.execute("ALTER TABLE watcher ADD COLUMN pid INTEGER CHECK(pid IS NULL OR pid > 0)")
     connection.commit()
     return connection
+
+
+BACKUP_TABLES = ("targets", "checks", "alerts")
+
+
+def _sqlite_sidecar(path: Path, suffix: str) -> Path:
+    """Return the `-wal` or `-shm` file SQLite keeps beside a database path."""
+    return Path(str(path) + suffix)
+
+
+def _remove_sqlite_sidecars(path: Path) -> None:
+    """Delete leftover WAL files so a backup is a single standalone database."""
+    for suffix in ("-wal", "-shm"):
+        _sqlite_sidecar(path, suffix).unlink(missing_ok=True)
+
+
+def _table_count(connection: sqlite3.Connection, table: str) -> int:
+    """Return how many rows `table` has, or 0 if that table is absent."""
+    present = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).fetchone()
+    if present is None:
+        return 0
+    return connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+
+def backup_database(source: Path, destination: Path, *, force: bool = False) -> dict:
+    """Copy a live SQLite database to a standalone file, including uncheckpointed WAL rows.
+
+    The source must already exist. The destination cannot be the source, a directory,
+    or an existing file unless `force` is true. The copy is written beside the
+    destination, checked, and moved into place.
+    """
+    if not source.is_file():
+        raise ValueError(f"Database does not exist: {source}")
+    if destination.exists() and destination.is_dir():
+        raise ValueError(f"Destination is a directory: {destination}")
+    if destination.exists():
+        if os.path.samefile(source, destination):
+            raise ValueError("Destination is the source database.")
+    elif source.resolve() == destination.resolve():
+        raise ValueError("Destination is the source database.")
+    if destination.exists() and not force:
+        raise ValueError(f"Destination already exists: {destination}. Pass --force to overwrite it.")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary_name = tempfile.mkstemp(
+        prefix=f".{destination.name}.", suffix=".backup", dir=destination.parent)
+    os.close(handle)
+    temporary = Path(temporary_name)
+    try:
+        with closing(sqlite3.connect(source, timeout=5.0)) as source_connection:
+            with closing(sqlite3.connect(temporary, timeout=5.0)) as destination_connection:
+                source_connection.backup(destination_connection)
+                # A backup is a new file; switch off WAL so closing it leaves one file.
+                destination_connection.execute("PRAGMA journal_mode=DELETE")
+                integrity = destination_connection.execute("PRAGMA integrity_check").fetchone()[0]
+                if integrity != "ok":
+                    raise sqlite3.DatabaseError(f"Backup failed integrity_check: {integrity}")
+                counts = {table: _table_count(destination_connection, table) for table in BACKUP_TABLES}
+        _remove_sqlite_sidecars(temporary)
+        os.replace(temporary, destination)
+        # An overwritten WAL database can leave sidecars that would apply to the new file.
+        _remove_sqlite_sidecars(destination)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        _remove_sqlite_sidecars(temporary)
+        raise
+    return {"source": str(source), "destination": str(destination), "bytes": destination.stat().st_size, **counts}
 
 
 def save(connection: sqlite3.Connection, result: Check) -> int:
@@ -996,6 +1065,9 @@ def parser() -> argparse.ArgumentParser:
     prune = commands.add_parser("prune", help="Delete old checks, keeping what later incidents and alerts need")
     prune.add_argument("--keep-days", type=int, required=True, help="Days of checks to keep, 1–36500")
     prune.add_argument("--dry-run", action="store_true", help="Report what would be deleted without deleting it")
+    backup = commands.add_parser("backup", help="Copy the live database to a standalone SQLite file")
+    backup.add_argument("destination", type=Path, metavar="DEST", help="File to write the backup to")
+    backup.add_argument("--force", action="store_true", help="Overwrite DEST if it already exists")
     run = commands.add_parser("run", help="Check one saved target and record the result, including when it is paused")
     run.add_argument("name")
     run.add_argument("--deadline", type=float, help="Override the target's saved deadline for this run")
@@ -1069,6 +1141,9 @@ def main(argv: list[str] | None = None) -> int:
     """Run one command and return its exit code."""
     args = parser().parse_args(argv)
     try:
+        if args.command == "backup":
+            print(json.dumps(backup_database(args.database, args.destination, force=args.force), indent=2))
+            return 0
         if args.command == "serve":
             serve(args.database, args.host, args.port)
             return 0
