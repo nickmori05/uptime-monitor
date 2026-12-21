@@ -42,6 +42,7 @@ options.
 | `health` | Exit 0 when the watcher is running, not stale, and holding its lock. |
 | `serve` | Serve the read-only JSON API and dashboard. |
 | `prune` | Delete old checks without changing later incidents or alerts. |
+| `backup` | Copy the live database to a standalone SQLite file. |
 
 ### Checks
 
@@ -564,6 +565,24 @@ prunes automatically, so run it from cron or a scheduled job. SQLite reuses the
 freed space rather than shrinking the file; to shrink it, run
 `sqlite3 FILE 'VACUUM'` while nothing else has the file open.
 
+### Backing up a live database
+
+```sh
+python3 monitor.py backup checks-backup.sqlite3
+python3 monitor.py backup checks-backup.sqlite3 --force
+```
+
+`backup DEST` writes a consistent snapshot of `--database` with SQLite's online
+backup, including checks that are still in the `-wal` file. The source must
+already exist; `backup` does not create an empty database. `DEST` cannot be the
+source file or a directory, and an existing `DEST` is left alone unless
+`--force` is passed. Parent directories of `DEST` are created if needed. The
+copy is written beside `DEST`, checked with `PRAGMA integrity_check`, and moved
+into place as one file, with no leftover `-wal` or `-shm`. The JSON report
+names the source, the destination, the backup's size in bytes, and how many
+targets, checks, and alerts it holds. `watch` and `serve` can keep the source
+open.
+
 ### Docker
 
 ```sh
@@ -599,7 +618,7 @@ commands, so the check is on this service rather than in the Dockerfile.
 ## Design
 
 - `monitor.py`: the command line, request probing, SQLite storage, targets,
-  batches, and the watcher.
+  batches, the watcher, and a live database backup.
 - `incidents.py`: rebuilds incidents from saved checks.
 - `uptime.py`: bounds each URL's uptime over a window from its incidents and
   the gaps between its checks.
@@ -688,7 +707,11 @@ leaves the row fresh; exit `0` for a fresh beat when the lock table cannot be
 read; exit `2` when the beat is not a
 timestamp or the database cannot be opened; the beat is left unchanged;
 `/api/health` is `200` or `503` for the same report, read-only, and `400`
-for a bad beat).
+for a bad beat), and `backup` (a live WAL writer can keep the source open, the
+single backup file holds every committed row and passes `integrity_check`, a
+missing source is not created, an existing destination is refused without
+`--force` and replaced with it, the source and a directory are refused as
+`DEST`, and a failed backup leaves no temporary file).
 
 `scripts/docker_smoke.py` needs Docker with Compose. It builds an isolated image
 and project, then checks failure and recovery against a fixture on an internal
@@ -841,12 +864,13 @@ same on every run; timings, and how many kills land and where, vary.
   other setting; anyone who can read the file can read their tokens.
 - The API and dashboard have no authentication, TLS, or write access.
 - Copying the `.sqlite3` file while a process has it open can omit the newest
-  checks: they sit in the `-wal` file until a checkpoint. Copy that file as
-  well, or copy the main file after every connection has closed, which
-  checkpoints and removes the `-wal` file. A copy of only the main file still
-  opens and passes `integrity_check`, so it looks complete when rows are
-  missing. Every process that opens the database, including the API, needs a
-  writable directory beside it for the `-shm` file.
+  checks: they sit in the `-wal` file until a checkpoint. Use `backup` for a
+  consistent snapshot of a live database. A raw copy of only the main file
+  still opens and passes `integrity_check`, so it looks complete when rows are
+  missing; copy the `-wal` file as well, or copy the main file after every
+  connection has closed, which checkpoints and removes the `-wal` file. Every
+  process that opens the database, including the API, needs a writable
+  directory beside it for the `-shm` file.
 
 ## Roadmap
 
@@ -910,3 +934,9 @@ and so are these:
     list ended at the single-watcher lock. This follows that: the lock is
     released the moment the process is gone, and the beat can stay fresh for
     up to 15 seconds after that.
+13. ~~Copy a live database without missing checks still in the WAL.~~ Done:
+    `backup DEST` writes a standalone SQLite snapshot with the online backup
+    API, including uncheckpointed `-wal` rows, and refuses to overwrite `DEST`
+    unless `--force` is passed. The written list ended at the health probe
+    seeing the lock. This follows that: a live watcher keeps writing, and a
+    copy of only the main `.sqlite3` file can miss those writes.
